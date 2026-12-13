@@ -6,6 +6,7 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 import subprocess
+from urllib.error import HTTPError, URLError
 import publisher as p
 import observer
 
@@ -58,6 +59,26 @@ class ContainerTests(unittest.TestCase):
         with patch.object(p.subprocess,'run',return_value=subprocess.CompletedProcess([],0)) as cmd:
             p.upload(self.state/'candidate.json','mods-profile.json','ftp.hamcult.com',21,'publisher@hamcult.com','a"\\password')
             args,kw=cmd.call_args;joined=' '.join(args[0]);self.assertNotIn('password',joined);self.assertIn('--ssl-reqd',joined);self.assertIn('-RNTO mods-profile.json',joined);self.assertIn('user = ',kw['input']);self.assertNotIn('--insecure',joined)
+    def test_state_preflight_preserves_existing_files(self):
+        existing=self.state/'published.json'
+        existing.write_text('original')
+        p.check_state()
+        self.assertEqual(existing.read_text(), 'original')
+        self.assertEqual(list(self.state.iterdir()), [existing])
+    def test_permission_failure_is_stage_specific(self):
+        with patch.object(p.tempfile, 'TemporaryFile', side_effect=PermissionError(13, 'private detail')):
+            with self.assertRaises(PermissionError) as err:
+                p.at_stage('state write check', p.check_state)
+        self.assertEqual(p.failure_message(err.exception), 'Publication failed at state write check: PermissionError (errno 13)')
+    def test_observer_and_public_errors_are_distinct_and_safe(self):
+        for stage, exc, expected in [
+            ('observer snapshot', URLError(ConnectionRefusedError(111, 'private URL')), 'URLError (ConnectionRefusedError, errno 111)'),
+            ('public HTTPS verification', HTTPError('https://private', 404, 'private body', None, None), 'HTTPError (HTTP 404)'),
+            ('FTPS upload', RuntimeError('FTPS publication failed (curl exit 67)'), 'RuntimeError (curl exit 67)'),
+        ]:
+            with self.assertRaises(type(exc)) as err:
+                p.at_stage(stage, unittest.mock.Mock(side_effect=exc))
+            self.assertEqual(p.failure_message(err.exception), f'Publication failed at {stage}: {expected}')
     def test_remote_path_rejected(self):
         with self.assertRaises(ValueError):p.upload(self.state/'x','../index.php','ftp.hamcult.com',21,'u','p')
 

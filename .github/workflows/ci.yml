@@ -24,7 +24,22 @@ jobs:
           export COMPOSE_PROJECT_NAME=hamcult-ci
           trap 'docker compose down -v' EXIT
           docker compose config --quiet
-          docker compose create state-init
+          docker compose create publisher
           docker run --rm --user 0:0 -v hamcult-ci_publisher-state:/state "$PUBLISHER_IMAGE" python -c "from pathlib import Path; import os; p=Path('/state/published.json'); p.write_text('preserve-me'); os.chown(p, 1000, 1000); os.chown('/state', 0, 0); os.chmod('/state', 0o755)"
-          docker compose up -d
-          docker compose exec -T publisher python -c "import os, tempfile, urllib.request; from pathlib import Path; assert os.getuid()==1000; assert Path('/state').stat().st_uid==1000; assert Path('/state/published.json').read_text()=='preserve-me'; tempfile.TemporaryFile(dir='/state').close(); assert urllib.request.urlopen('http://observer:8080/snapshot').status==200"
+          docker compose up -d --remove-orphans
+          test "$(docker compose config --services | sort | paste -sd, -)" = observer,publisher
+          check_publisher() {
+            for attempt in $(seq 1 20); do
+              if docker compose exec -T --user 1000:1000 publisher python -c "import os, tempfile, urllib.request; from pathlib import Path; s=dict(line.split(':',1) for line in Path('/proc/1/status').read_text().splitlines() if ':' in line); assert s['Uid'].split()==['1000']*4; assert s['Gid'].split()==['1000']*4; assert not s['Groups'].split(); assert all(int(s[k],16)==0 for k in ('CapEff','CapPrm','CapAmb')); assert s['NoNewPrivs'].strip()=='1'; assert Path('/state').stat().st_uid==1000; assert Path('/state/published.json').read_text()=='preserve-me'; tempfile.TemporaryFile(dir='/state').close(); assert urllib.request.urlopen('http://observer:8080/snapshot', timeout=5).status==200"; then
+                return 0
+              fi
+              sleep 1
+            done
+            docker compose logs
+            return 1
+          }
+          check_publisher
+          docker compose stop publisher
+          docker run --rm --user 0:0 -v hamcult-ci_publisher-state:/state "$PUBLISHER_IMAGE" python -c "import os; os.chown('/state', 0, 0); os.chmod('/state', 0o755)"
+          docker compose start publisher
+          check_publisher

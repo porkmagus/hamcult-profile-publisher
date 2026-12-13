@@ -25,6 +25,22 @@ class ContainerTests(unittest.TestCase):
             self.assertIn('Published 1',p.run_once());self.assertIn('Already published',p.run_once());up.assert_called_once();v.assert_called_once()
             data=json.loads((self.state/'candidate.json').read_text());self.assertEqual(data['schema'],1);self.assertEqual(data['appId'],440900);self.assertEqual(data['mods'][0]['id'],'12345');self.assertNotIn('secret',json.dumps(data))
             self.obj['Id']='id2';self.assertIn('Published 1',p.run_once());self.assertEqual(up.call_count,2)
+    def test_legacy_and_vanilla(self):
+        with patch.dict(os.environ,{'PROFILE_ID':'conan-legacy','FTPS_REMOTE_FILE':'mods-profile-legacy.json','PUBLIC_PROFILE_URL':'https://conan.hamcult.com/mods-profile-legacy.json'}),patch.object(p,'upload') as up,patch.object(p,'verify'):
+            self.assertIn('Published 1',p.run_once())
+            data=json.loads((self.state/'candidate.json').read_text())
+            self.assertEqual((data['schema'],data['edition'],data['profileId'],data['adapter']),(2,'legacy','conan-legacy','conan-workshop'))
+            self.obj['Id']='vanilla';self.obj['Config']['Env']=['MODS=','QUERY_PORT=27015']
+            (self.mods/'modlist.txt').write_bytes(b'')
+            self.assertIn('Published 0',p.run_once())
+            self.assertEqual(json.loads((self.state/'candidate.json').read_text())['mods'],[])
+            self.obj['Id']='missing';self.obj['Config']['Env']=['QUERY_PORT=27015']
+            with self.assertRaises(ValueError):p.run_once()
+            self.assertEqual(up.call_count,2)
+    def test_cross_edition_refused(self):
+        with patch.dict(os.environ,{'PROFILE_ID':'conan-legacy'}),patch.object(p,'upload') as up:
+            with self.assertRaises(ValueError):p.run_once()
+            up.assert_not_called()
     def test_failed_verification_retries(self):
         with patch.object(p,'upload') as up,patch.object(p,'verify',side_effect=[RuntimeError('mismatch'),None]):
             with self.assertRaises(RuntimeError):p.run_once()

@@ -1,4 +1,4 @@
-"""Independent Enhanced profile publisher. No Docker socket access."""
+"""Independent per-server profile publisher. No Docker socket access."""
 import hashlib
 import json
 import os
@@ -54,6 +54,26 @@ def verify(url, payload):
     if data!=payload: raise RuntimeError('Public profile checksum mismatch')
 
 
+PROFILES = {
+    'conan-enhanced': ('enhanced', 'mods-profile.json'),
+    'conan-legacy': ('legacy', 'mods-profile-legacy.json'),
+}
+
+def profile_settings(remote, public):
+    profile = setting('PROFILE_ID', 'conan-enhanced')
+    if profile not in PROFILES: raise ValueError('Unsupported profile')
+    edition, filename = PROFILES[profile]
+    u = urlsplit(public)
+    # Allow separate test filenames, never another edition's live endpoint.
+    other = PROFILES['conan-legacy' if edition == 'enhanced' else 'conan-enhanced'][1]
+    if remote == other or u.path == '/'+other: raise ValueError('Cross-edition publication refused')
+    if edition == 'legacy':
+        if remote not in ('mods-profile-legacy.json','publisher-legacy-test.json'):
+            raise ValueError('Use a dedicated Legacy profile filename')
+        if u.scheme != 'https' or u.hostname != 'conan.hamcult.com' or u.path != '/'+remote or u.query or u.fragment:
+            raise ValueError('Legacy profile must use its dedicated HTTPS endpoint')
+    return profile, edition
+
 def run_once():
     mods_dir=setting('HAMCULT_MODS_DIR','/game-mods')
     modlist=os.environ.get('HAMCULT_MODLIST_PATH') or None
@@ -62,27 +82,31 @@ def run_once():
     if min_up<0: raise ValueError('Invalid minimum uptime')
     remote=setting('FTPS_REMOTE_FILE','mods-profile.json')
     public=setting('PUBLIC_PROFILE_URL','https://conan.hamcult.com/mods-profile.json')
+    profile, edition = profile_settings(remote, public)
+    allow_empty = edition == 'legacy'
     host=setting('FTPS_HOST','ftp.hamcult.com');port=int(setting('FTPS_PORT','21'));user=setting('FTPS_USERNAME','publisher@hamcult.com')
     site=Path(setting('STATE_DIR','/state'))
     statefile=site/'published.json'
     o=snapshot()
     if not core.eligible(o,min_up): raise core.Pending('Waiting for stable container startup')
     key=core.startup(o)
-    scope=hashlib.sha256(json.dumps([host,port,user,remote,public,mods_dir,modlist,query,setting('SERVER_NAME','HamCult Orgy Barn')]).encode()).hexdigest()
+    scope=hashlib.sha256(json.dumps([profile,host,port,user,remote,public,mods_dir,modlist,query,setting('SERVER_NAME','HamCult Orgy Barn')]).encode()).hexdigest()
     try: old=json.loads(statefile.read_text())
     except (OSError,ValueError): old={}
     if isinstance(old,dict) and old.get('startup')==key and old.get('scope')==scope: return 'Already published this startup'
     if not core.query(o,query): raise core.Pending('Waiting for Conan game query response')
-    mods,checked=core.capture(o,mods_dir,modlist)
+    mods,checked=core.capture(o,mods_dir,modlist,allow_empty=allow_empty)
     now=snapshot()
-    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now)!=core.ids(o) or not core.query(now,query): raise core.Pending('Server changed during capture')
-    if any(core.signature(p)!=s for p,s in checked.items()): raise core.Pending('Mod files changed during capture')
+    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now,allow_empty=allow_empty)!=core.ids(o,allow_empty=allow_empty) or not core.query(now,query): raise core.Pending('Server changed during capture')
+    if any(core.signature(p,allow_empty=allow_empty)!=s for p,s in checked.items()): raise core.Pending('Mod files changed during capture')
     payload={'schema':1,'appId':440900,'server':setting('SERVER_NAME','HamCult Orgy Barn'),'startup':key,'publishedAt':datetime.now(timezone.utc).isoformat(),'mods':mods}
+    if edition == 'legacy':
+        payload.update(schema=2,game='conan-exiles',edition=edition,profileId=profile,adapter='conan-workshop')
     path=site/'candidate.json';core.publish(path,payload)
     raw=path.read_bytes()
     # Verify again just before the external upload; state is recorded only after HTTPS verification.
     now=snapshot()
-    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now)!=core.ids(o) or not core.query(now,query) or any(core.signature(p)!=s for p,s in checked.items()): raise core.Pending('Server changed before upload')
+    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now,allow_empty=allow_empty)!=core.ids(o,allow_empty=allow_empty) or not core.query(now,query) or any(core.signature(p,allow_empty=allow_empty)!=s for p,s in checked.items()): raise core.Pending('Server changed before upload')
     upload(path,remote,host,port,user,password())
     verify(public,raw)
     core.publish(statefile,{'startup':key,'scope':scope,'sha256':hashlib.sha256(raw).hexdigest()})

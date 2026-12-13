@@ -49,8 +49,10 @@ def env(o, key, default=None):
     return values[0] if values else default
 
 
-def ids(o):
-    v = (env(o, 'MODS', '')).split(',')
+def ids(o, allow_empty=False):
+    raw = env(o, 'MODS', None)
+    if allow_empty and raw is not None and not raw.strip(): return []
+    v = (raw or '').split(',')
     v = [x.strip() for x in v]
     if not 1 <= len(v) <= 300 or any(not ID.fullmatch(x) for x in v) or len(set(v))!=len(v):
         raise ValueError('Invalid or duplicate MODS IDs')
@@ -97,9 +99,9 @@ def root(o, mods_dir=None):
     return Path(mounts[0]).resolve(strict=True) / 'ConanSandbox' / 'Mods'
 
 
-def signature(path):
+def signature(path, allow_empty=False):
     s=path.stat()
-    if not stat.S_ISREG(s.st_mode) or not s.st_size: raise ValueError('Empty or invalid content: '+path.name)
+    if not stat.S_ISREG(s.st_mode) or (not allow_empty and not s.st_size): raise ValueError('Empty or invalid content: '+path.name)
     return (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
 
 
@@ -120,15 +122,15 @@ def modlist_path(base, override=None):
     return path
 
 
-def capture(o, mods_dir=None, modlist_override=None):
-    base=root(o, mods_dir); modlist=modlist_path(base, modlist_override); before=signature(modlist)
+def capture(o, mods_dir=None, modlist_override=None, allow_empty=False):
+    base=root(o, mods_dir); modlist=modlist_path(base, modlist_override); before=signature(modlist, allow_empty=allow_empty)
     raw=modlist.read_text(encoding='utf-8-sig'); pairs=[]
     for line in raw.splitlines():
         if not line.strip(): continue
         m=PAK.fullmatch(line.strip())
         if not m: raise ValueError('Unexpected generated modlist entry')
         pairs.append(m.groups())
-    if [id for id,_ in pairs]!=ids(o):
+    if [id for id,_ in pairs]!=ids(o, allow_empty=allow_empty):
         raise Pending('Generated modlist does not match configured order (missing or multiple PAKs)')
     checked={modlist:before}; mods=[]
     for id,name in pairs:

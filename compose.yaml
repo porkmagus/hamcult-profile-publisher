@@ -1,6 +1,6 @@
 services:
   observer:
-    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:0.1.0}
+    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
     command: ["python", "/app/observer.py"]
     user: "0:0"
     restart: unless-stopped
@@ -15,7 +15,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [observation]
   publisher:
-    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:0.1.0}
+    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

@@ -1,0 +1,50 @@
+# HamCult Profile Publisher 0.1.0 — Enhanced candidate
+
+Independent Arcane Compose project, based on the v6.1 publisher and configurable-path patch. Initial target is the running Indifferent Broccoli Enhanced server. No browser extension changes. Legacy is intentionally not enabled: its modlist format and client compatibility require an adapter audit.
+
+## Confirmed initial target
+
+- Docker container: `conan-exiles-enhanced`
+- Host mod directory: `/var/lib/docker/volumes/arcane-data/_data/projects/conanenhanced/server-files/ConanSandbox/Mods`
+- Container query: published UDP 27015 on `192.168.6.10`
+- FTPS: `ftp.hamcult.com:21`, explicit TLS with certificate verification, passive mode
+- Production profile: `https://conan.hamcult.com/mods-profile.json`
+- First deployment deliberately uses `publisher-test.json` so the existing extension profile is not modified.
+
+## Build and release
+
+Create an empty `porkmagus/hamcult-profile-publisher` GitHub repository (not created by this package), copy these files into its root, then commit and push. Tag `v0.1.0` to run the included GHCR workflow and produce `ghcr.io/porkmagus/hamcult-profile-publisher:0.1.0` for Linux AMD64. If the package is private, configure registry authentication in Arcane. No release has been published yet. Inspect/review code before granting the observer Docker socket access.
+
+Alternatively build locally on HamCult after extracting the ZIP:
+
+```sh
+cd hamcult-profile-publisher
+sudo docker build -t hamcult-profile-publisher:0.1.0 .
+```
+
+Set `PUBLISHER_IMAGE=hamcult-profile-publisher:0.1.0` in Arcane if using this local build. Do not request an image pull for the local-only tag.
+
+## Deployment in Arcane
+
+Create a separate project called `hamcult-profile-publisher` on HamCult and paste `compose.yaml`. Set `FTPS_PASSWORD` in the project's environment (not in Git). Defaults match the supplied container inspection. Adjust `FTPS_USERNAME` if the verified FTP login differs. The publisher also supports a mounted password file through `FTPS_PASSWORD_FILE` in code; the supplied template uses environment injection for simplicity. Docker administrators can inspect container environment values; do not share raw `docker inspect` output. If using a local `.env`, protect it with chmod 600 and use single-quoted values for literal `$` characters. Never commit it.
+
+The source path must exist and the mods must be readable to UID 1000 inside the publisher. Do not recursively chmod the game installation; review ownership and permissions if denied. `create_host_path: false` prevents silently creating the wrong source directory. The publisher runs nonroot, mounts only the mods directory read-only, and has no raw Docker socket or published ports. The observer has a raw Docker socket, effectively host-equivalent access even though mounted read-only. Its fixed-target API returns only startup state, configured mod IDs and query port; it has no published ports and is attached to a private internal network. This is a trusted, small companion service, not a security boundary against a compromised observer. Both services use the same image. No general Docker API proxy is exposed. Keep the observer isolated and audit the image before deployment.
+
+If UFW prevents the publisher from accessing the host's published query port, diagnose the Docker-to-host route and use a narrowly scoped rule or a dedicated shared game network; do not expose more WAN ports. No GPU is needed.
+
+## Acceptance
+
+1. Confirm the actual modlist exists and matches the configured MODS order. Keep only one publisher instance for each remote filename.
+2. Deploy with defaults `FTPS_REMOTE_FILE=publisher-test.json`, `PUBLIC_PROFILE_URL=https://conan.hamcult.com/publisher-test.json`. The game must be healthy, at least 180 seconds old, and answer A2S_INFO.
+3. Inspect Arcane logs for `Published 46 verified mods for this startup` (or current count). Fetch the test JSON and confirm `schema=1`, `appId=440900`, exact mod ID order, and PAK/companion SHA-256 hashes. State is written only after the remote HTTPS bytes match the upload. If publication fails, check connectivity, query, permissions, and hosting logs. Temporary files may remain after interrupted uploads. The last published profile is not deleted before renaming the new file.
+4. Restart only the publisher and verify the same startup is skipped. A fresh game startup should cause a fresh publication. No game restart is required for the first test. This is a functional smoke test, not a soak test.
+5. After confirming the test profile, set `FTPS_REMOTE_FILE=mods-profile.json` and `PUBLIC_PROFILE_URL=https://conan.hamcult.com/mods-profile.json`, redeploy publisher only. Destination changes invalidate the saved publication scope. Disable any former Contabo publisher that could overwrite the same destination. Verify existing extension sync.
+6. Prefer a directory-restricted FTPS account for production. The filename validation only limits this program, not what stolen FTP credentials can modify. If restricting to a separate directory, use hosting-side URL mapping to preserve the public profile URL and test it before cutover.
+
+## Future custom image
+
+Change `CONAN_MODS_HOST_PATH`, `CONAN_CONTAINER`, `QUERY_ADDRESS` and if needed `GAME_MODS_ENV`, `GAME_QUERY_ENV`, or `HAMCULT_MODLIST_PATH`. The adapter currently expects `*WORKSHOP_ID\\Name.pak` entries, one PAK per ID in Workshop ID subdirectories, and comma-separated configured IDs; an incompatible layout requires adapter work. A separate modlist outside the mounted tree requires an additional read-only mount. Multiple simultaneous servers can use separate project instances and distinct profile filenames; this version is not a multi-server daemon.
+
+## Tests and limitations
+
+`python -m unittest discover -s tests -v` passes 15 tests (8 inherited, 7 new), including publication retry, startup identity, sanitization and curl command construction. YAML syntax parsed. No Docker daemon, live Conan, FTPS account, registry publishing, or end-to-end network tests were available in the build environment. FTPS and HTTPS behavior must be verified on HamCult. The user's manual FTPS upload and public SHA-256 verification were successful. This is an integration candidate, not a production-validated release. The final rename publishes a snapshot verified immediately before upload; a restart during the network transfer itself cannot be excluded. A failed HTTPS verification triggers a retry but cannot undo an already completed rename.

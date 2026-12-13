@@ -1,0 +1,50 @@
+services:
+  observer:
+    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:0.1.0}
+    command: ["python", "/app/observer.py"]
+    user: "0:0"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      CONTAINER_NAME: ${CONAN_CONTAINER:-conan-exiles-enhanced}
+      GAME_MODS_ENV: ${GAME_MODS_ENV:-MODS}
+      GAME_QUERY_ENV: ${GAME_QUERY_ENV:-QUERY_PORT}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [observation]
+  publisher:
+    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:0.1.0}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      HAMCULT_MODS_DIR: /game-mods
+      HAMCULT_MODLIST_PATH: ${HAMCULT_MODLIST_PATH:-/game-mods/modlist.txt}
+      QUERY_ADDRESS: ${QUERY_ADDRESS:-192.168.6.10:27015}
+      SERVER_NAME: ${SERVER_NAME:-HamCult Orgy Barn}
+      MIN_UPTIME: ${MIN_UPTIME:-180}
+      POLL_INTERVAL: ${POLL_INTERVAL:-60}
+      FTPS_HOST: ${FTPS_HOST:-ftp.hamcult.com}
+      FTPS_PORT: ${FTPS_PORT:-21}
+      FTPS_USERNAME: ${FTPS_USERNAME:-publisher@hamcult.com}
+      FTPS_PASSWORD: ${FTPS_PASSWORD:?Set the FTP password in Arcane}
+      FTPS_REMOTE_FILE: ${FTPS_REMOTE_FILE:-publisher-test.json}
+      PUBLIC_PROFILE_URL: ${PUBLIC_PROFILE_URL:-https://conan.hamcult.com/publisher-test.json}
+    volumes:
+      - type: bind
+        source: ${CONAN_MODS_HOST_PATH:-/var/lib/docker/volumes/arcane-data/_data/projects/conanenhanced/server-files/ConanSandbox/Mods}
+        target: /game-mods
+        read_only: true
+        bind:
+          create_host_path: false
+      - publisher-state:/state
+    networks: [observation, egress]
+networks:
+  observation:
+    internal: true
+  egress: {}
+volumes:
+  publisher-state: {}

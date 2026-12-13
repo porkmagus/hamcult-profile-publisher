@@ -1,0 +1,103 @@
+"""Independent Enhanced profile publisher. No Docker socket access."""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.request import urlopen, Request
+from urllib.parse import urlsplit, urlencode
+import profile_core as core
+
+
+def setting(key, default=None):
+    value=os.environ.get(key, default)
+    if not value: raise ValueError('Missing setting: '+key)
+    return value
+
+
+def snapshot():
+    with urlopen('http://observer:8080/snapshot',timeout=15) as r:
+        return json.loads(r.read(1024*1024))
+
+
+def password():
+    path=os.environ.get('FTPS_PASSWORD_FILE')
+    return Path(path).read_text().rstrip('\r\n') if path else setting('FTPS_PASSWORD')
+
+
+def curl_quote(s):
+    if any(ord(x)<32 or ord(x)==127 for x in s): raise ValueError('Invalid FTP credential')
+    return '"'+s.replace('\\','\\\\').replace('"','\\"')+'"'
+
+
+def upload(path, remote, host, port, user, secret):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*\.json',remote): raise ValueError('Invalid remote profile filename')
+    if not re.fullmatch(r'[A-Za-z0-9.-]+',host) or not 1<=port<=65535: raise ValueError('Invalid FTP endpoint')
+    tmp='hamcult-publish-'+uuid.uuid4().hex+'.tmp'
+    config='user = '+curl_quote(user+':'+secret)+'\n'
+    cmd=['curl','--disable','--config','-','--silent','--show-error','--fail','--ssl-reqd','--connect-timeout','15','--max-time','180','--upload-file',str(path),'--quote','-RNFR '+tmp,'--quote','-RNTO '+remote,f'ftp://{host}:{port}/{tmp}']
+    result=subprocess.run(cmd,input=config,text=True,capture_output=True,timeout=190)
+    if result.returncode: raise RuntimeError(f'FTPS publication failed (curl exit {result.returncode})')
+
+
+def verify(url, payload):
+    u=urlsplit(url)
+    if u.scheme!='https' or not u.hostname or u.username or u.password or u.fragment: raise ValueError('Invalid public HTTPS URL')
+    check=url+('&' if u.query else '?')+urlencode({'hamcult_verify':uuid.uuid4().hex})
+    with urlopen(Request(check,headers={'Cache-Control':'no-cache','Accept-Encoding':'identity'}),timeout=30) as r:
+        if urlsplit(r.geturl()).scheme!='https': raise RuntimeError('Public profile redirected to non-HTTPS')
+        data=r.read(len(payload)+1)
+    if data!=payload: raise RuntimeError('Public profile checksum mismatch')
+
+
+def run_once():
+    mods_dir=setting('HAMCULT_MODS_DIR','/game-mods')
+    modlist=os.environ.get('HAMCULT_MODLIST_PATH') or None
+    query=setting('QUERY_ADDRESS','192.168.6.10:27015')
+    min_up=int(setting('MIN_UPTIME','180'))
+    if min_up<0: raise ValueError('Invalid minimum uptime')
+    remote=setting('FTPS_REMOTE_FILE','mods-profile.json')
+    public=setting('PUBLIC_PROFILE_URL','https://conan.hamcult.com/mods-profile.json')
+    host=setting('FTPS_HOST','ftp.hamcult.com');port=int(setting('FTPS_PORT','21'));user=setting('FTPS_USERNAME','publisher@hamcult.com')
+    site=Path(setting('STATE_DIR','/state'))
+    statefile=site/'published.json'
+    o=snapshot()
+    if not core.eligible(o,min_up): raise core.Pending('Waiting for stable container startup')
+    key=core.startup(o)
+    scope=hashlib.sha256(json.dumps([host,port,user,remote,public,mods_dir,modlist,query,setting('SERVER_NAME','HamCult Orgy Barn')]).encode()).hexdigest()
+    try: old=json.loads(statefile.read_text())
+    except (OSError,ValueError): old={}
+    if isinstance(old,dict) and old.get('startup')==key and old.get('scope')==scope: return 'Already published this startup'
+    if not core.query(o,query): raise core.Pending('Waiting for Conan game query response')
+    mods,checked=core.capture(o,mods_dir,modlist)
+    now=snapshot()
+    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now)!=core.ids(o) or not core.query(now,query): raise core.Pending('Server changed during capture')
+    if any(core.signature(p)!=s for p,s in checked.items()): raise core.Pending('Mod files changed during capture')
+    payload={'schema':1,'appId':440900,'server':setting('SERVER_NAME','HamCult Orgy Barn'),'startup':key,'publishedAt':datetime.now(timezone.utc).isoformat(),'mods':mods}
+    path=site/'candidate.json';core.publish(path,payload)
+    raw=path.read_bytes()
+    # Verify again just before the external upload; state is recorded only after HTTPS verification.
+    now=snapshot()
+    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now)!=core.ids(o) or not core.query(now,query) or any(core.signature(p)!=s for p,s in checked.items()): raise core.Pending('Server changed before upload')
+    upload(path,remote,host,port,user,password())
+    verify(public,raw)
+    core.publish(statefile,{'startup':key,'scope':scope,'sha256':hashlib.sha256(raw).hexdigest()})
+    return f'Published {len(mods)} verified mods for this startup'
+
+
+def main():
+    interval=int(setting('POLL_INTERVAL','60'))
+    if interval<10: raise ValueError('Polling interval must be at least 10 seconds')
+    last=None
+    while True:
+        try: msg=run_once()
+        except core.Pending as e: msg=str(e)
+        except Exception as e: msg='Publication failed: '+type(e).__name__ # do not expose credentials or raw HTTP data
+        if msg!=last: print(msg,flush=True);last=msg
+        time.sleep(interval)
+
+if __name__=='__main__': main()

@@ -1,4 +1,16 @@
 services:
+  state-init:
+    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
+    user: "0:0"
+    command: ["python", "-c", "import os; os.chown('/state', 1000, 1000); os.chmod('/state', 0o755); print('Publisher state directory initialized', flush=True)"]
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    security_opt: [no-new-privileges:true]
+    network_mode: none
+    volumes:
+      - publisher-state:/state
   observer:
     image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
     command: ["python", "/app/observer.py"]
@@ -14,6 +26,12 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [observation]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/snapshot', timeout=12).close()"]
+      interval: 5s
+      timeout: 15s
+      retries: 12
+      start_period: 5s
   publisher:
     image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
     restart: unless-stopped
@@ -43,6 +61,11 @@ services:
           create_host_path: false
       - publisher-state:/state
     networks: [observation, egress]
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+      observer:
+        condition: service_healthy
 networks:
   observation:
     internal: true

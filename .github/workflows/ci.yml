@@ -11,3 +11,20 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m unittest discover -s tests -v
+      - name: Smoke-test Compose state repair and observer readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PUBLISHER_IMAGE=hamcult-publisher-ci:local
+          export CONAN_CONTAINER=hamcult-ci-no-game
+          export CONAN_MODS_HOST_PATH="$RUNNER_TEMP/hamcult-ci-mods"
+          export FTPS_PASSWORD=ci-placeholder-not-real
+          mkdir -p "$CONAN_MODS_HOST_PATH"
+          docker build -t "$PUBLISHER_IMAGE" .
+          export COMPOSE_PROJECT_NAME=hamcult-ci
+          trap 'docker compose down -v' EXIT
+          docker compose config --quiet
+          docker compose create state-init
+          docker run --rm --user 0:0 -v hamcult-ci_publisher-state:/state "$PUBLISHER_IMAGE" python -c "from pathlib import Path; import os; p=Path('/state/published.json'); p.write_text('preserve-me'); os.chown(p, 1000, 1000); os.chown('/state', 0, 0); os.chmod('/state', 0o755)"
+          docker compose up -d
+          docker compose exec -T publisher python -c "import os, tempfile, urllib.request; from pathlib import Path; assert os.getuid()==1000; assert Path('/state').stat().st_uid==1000; assert Path('/state/published.json').read_text()=='preserve-me'; tempfile.TemporaryFile(dir='/state').close(); assert urllib.request.urlopen('http://observer:8080/snapshot').status==200"

@@ -1,6 +1,6 @@
 # HamCult Profile Publisher 0.1.0 — Enhanced candidate
 
-Independent Arcane Compose project, based on the v6.1 publisher and configurable-path patch. Initial target is the running Indifferent Broccoli Enhanced server. No browser extension changes. Legacy is intentionally not enabled: its modlist format and client compatibility require an adapter audit.
+Independent Arcane Compose project, based on the v6.1 publisher and configurable-path patch. Initial target is the running Indifferent Broccoli Enhanced server. No browser extension changes. The Legacy profile is opt-in via PROFILE_ID=conan-legacy and requires the Broccoli-compatible mod layout. Enhanced remains the default and retains schema 1.
 
 ## Confirmed initial target
 
@@ -48,3 +48,7 @@ Change `CONAN_MODS_HOST_PATH`, `CONAN_CONTAINER`, `QUERY_ADDRESS` and if needed 
 ## Tests and limitations
 
 `python -m unittest discover -s tests -v` passes 15 tests (8 inherited, 7 new), including publication retry, startup identity, sanitization and curl command construction. YAML syntax parsed. No Docker daemon, live Conan, FTPS account, registry publishing, or end-to-end network tests were available in the build environment. FTPS and HTTPS behavior must be verified on HamCult. The user's manual FTPS upload and public SHA-256 verification were successful. This is an integration candidate, not a production-validated release. The final rename publishes a snapshot verified immediately before upload; a restart during the network transfer itself cannot be excluded. A failed HTTPS verification triggers a retry but cannot undo an already completed rename.
+
+## Legacy profile (HamCult Sync 7.0)
+
+Create a separate Arcane project (e.g. `hamcult-profile-publisher-legacy`) using the same Compose and a separate state volume. Set `PROFILE_ID=conan-legacy`, `CONAN_CONTAINER` to the actual Legacy container name, `CONAN_MODS_HOST_PATH` to its real `server-files/ConanSandbox/Mods` directory, and `QUERY_ADDRESS` to its actual published query endpoint. Do not guess the ports or mount source. `GAME_MODS_ENV=MODS` is the new runtime contract; use `MOD_IDS` only if the source layout also satisfies the contract. This publisher does not infer a game's edition from app 440900; the operator must point it at the correct verified Legacy instance. Never reuse the Enhanced publisher state volume or remote filename. First publish to `publisher-legacy-test.json` with the corresponding HTTPS URL, inspect the exact ordered IDs and fingerprints, then change both remote filename and URL to `mods-profile-legacy.json` and `https://conan.hamcult.com/mods-profile-legacy.json`. The production extension has these fixed endpoints. Legacy emits schema 2 with `game=conan-exiles`, `edition=legacy`, `profileId=conan-legacy`, `adapter=conan-workshop`. Only an explicitly empty MODS plus an existing empty modlist qualifies for a vanilla snapshot. A missing file or MODS variable is rejected. Same single-PAK restriction applies. No live Legacy publication or Windows client join has been validated yet.

@@ -21,6 +21,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     environment:
+      PROFILE_ID: ${PROFILE_ID:-conan-enhanced}
       HAMCULT_MODS_DIR: /game-mods
       HAMCULT_MODLIST_PATH: ${HAMCULT_MODLIST_PATH:-/game-mods/modlist.txt}
       QUERY_ADDRESS: ${QUERY_ADDRESS:-192.168.6.10:27015}

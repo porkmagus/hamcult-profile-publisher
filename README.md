@@ -32,6 +32,14 @@ The source path must exist and the mods must be readable to UID 1000 inside the 
 
 If UFW prevents the publisher from accessing the host's published query port, diagnose the Docker-to-host route and use a narrowly scoped rule or a dedicated shared game network; do not expose more WAN ports. No GPU is needed.
 
+## Fresh deploys and redeploys
+
+Use the current Compose template, not just a newly pulled image. The `state-init` one-shot container mounts only this project's named state volume and restores ownership of the directory to UID/GID 1000 with mode 0755 before publication. It does not delete or rewrite existing publication JSON, access game files, or use the Docker socket. Exit code 0 (Exited) is normal for this service. The observer health check verifies its snapshot endpoint; the publisher waits for both dependencies. The publisher also checks real state write access at startup and retries if denied. A restart of only the publisher does not rerun Compose dependencies: redeploy the project if initialization is needed. No Conan server restart is required.
+
+Retain the existing project's name, state volume, FTPS credentials, real game container, mod mount and production URL when updating. Do not remove volumes. Existing Enhanced production projects must explicitly retain `FTPS_REMOTE_FILE=mods-profile.json` and `PUBLIC_PROFILE_URL=https://conan.hamcult.com/mods-profile.json`. The generic template deliberately keeps nonproduction defaults for new installations. Legacy must use a separate project and its own matching destination.
+
+Publication failures now name the failing stage (state write, observer snapshot, mod capture, FTPS upload or HTTPS verification) and include safe error codes without printing credentials or raw network exceptions.
+
 ## Acceptance
 
 1. Confirm the actual modlist exists and matches the configured MODS order. Keep only one publisher instance for each remote filename.

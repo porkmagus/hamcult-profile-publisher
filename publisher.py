@@ -5,10 +5,12 @@ import os
 import re
 import subprocess
 import time
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import urlopen, Request
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlencode
 import profile_core as core
 
@@ -17,6 +19,43 @@ def setting(key, default=None):
     value=os.environ.get(key, default)
     if not value: raise ValueError('Missing setting: '+key)
     return value
+
+
+def at_stage(stage, action, *args, **kwargs):
+    try:
+        return action(*args, **kwargs)
+    except core.Pending:
+        raise
+    except Exception as exc:
+        exc.hamcult_stage = stage
+        raise
+
+
+def check_state():
+    # Exercise real directory write access without changing published state.
+    with tempfile.TemporaryFile(dir=setting('STATE_DIR', '/state')):
+        pass
+
+
+def failure_message(exc):
+    stage = getattr(exc, 'hamcult_stage', 'configuration or validation')
+    detail = type(exc).__name__
+    if isinstance(exc, HTTPError):
+        detail += f' (HTTP {exc.code})'
+    elif isinstance(exc, URLError):
+        reason = exc.reason
+        detail += ' (' + type(reason).__name__
+        if isinstance(getattr(reason, 'errno', None), int):
+            detail += f', errno {reason.errno}'
+        detail += ')'
+    elif isinstance(exc, OSError) and isinstance(exc.errno, int):
+        detail += f' (errno {exc.errno})'
+    elif stage == 'FTPS upload' and isinstance(exc, RuntimeError):
+        match = re.fullmatch(r'FTPS publication failed \(curl exit ([0-9]+)\)', str(exc))
+        if match:
+            detail += f' (curl exit {match.group(1)})'
+    # Never emit raw exception messages, credentials, URLs, or HTTP bodies.
+    return f'Publication failed at {stage}: {detail}'
 
 
 def snapshot():
@@ -87,7 +126,7 @@ def run_once():
     host=setting('FTPS_HOST','ftp.hamcult.com');port=int(setting('FTPS_PORT','21'));user=setting('FTPS_USERNAME','publisher@hamcult.com')
     site=Path(setting('STATE_DIR','/state'))
     statefile=site/'published.json'
-    o=snapshot()
+    o=at_stage('observer snapshot', snapshot)
     if not core.eligible(o,min_up): raise core.Pending('Waiting for stable container startup')
     key=core.startup(o)
     scope=hashlib.sha256(json.dumps([profile,host,port,user,remote,public,mods_dir,modlist,query,setting('SERVER_NAME','HamCult Orgy Barn')]).encode()).hexdigest()
@@ -95,21 +134,21 @@ def run_once():
     except (OSError,ValueError): old={}
     if isinstance(old,dict) and old.get('startup')==key and old.get('scope')==scope: return 'Already published this startup'
     if not core.query(o,query): raise core.Pending('Waiting for Conan game query response')
-    mods,checked=core.capture(o,mods_dir,modlist,allow_empty=allow_empty)
-    now=snapshot()
+    mods,checked=at_stage('mod file capture', core.capture, o, mods_dir, modlist, allow_empty=allow_empty)
+    now=at_stage('observer snapshot', snapshot)
     if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now,allow_empty=allow_empty)!=core.ids(o,allow_empty=allow_empty) or not core.query(now,query): raise core.Pending('Server changed during capture')
     if any(core.signature(p,allow_empty=allow_empty)!=s for p,s in checked.items()): raise core.Pending('Mod files changed during capture')
     payload={'schema':1,'appId':440900,'server':setting('SERVER_NAME','HamCult Orgy Barn'),'startup':key,'publishedAt':datetime.now(timezone.utc).isoformat(),'mods':mods}
     if edition == 'legacy':
         payload.update(schema=2,game='conan-exiles',edition=edition,profileId=profile,adapter='conan-workshop')
-    path=site/'candidate.json';core.publish(path,payload)
-    raw=path.read_bytes()
+    path=site/'candidate.json';at_stage('state candidate write', core.publish, path, payload)
+    raw=at_stage('state candidate read', path.read_bytes)
     # Verify again just before the external upload; state is recorded only after HTTPS verification.
-    now=snapshot()
+    now=at_stage('observer snapshot', snapshot)
     if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now,allow_empty=allow_empty)!=core.ids(o,allow_empty=allow_empty) or not core.query(now,query) or any(core.signature(p,allow_empty=allow_empty)!=s for p,s in checked.items()): raise core.Pending('Server changed before upload')
-    upload(path,remote,host,port,user,password())
-    verify(public,raw)
-    core.publish(statefile,{'startup':key,'scope':scope,'sha256':hashlib.sha256(raw).hexdigest()})
+    at_stage('FTPS upload', upload, path, remote, host, port, user, at_stage('FTPS credentials', password))
+    at_stage('public HTTPS verification', verify, public, raw)
+    at_stage('published state write', core.publish, statefile, {'startup':key,'scope':scope,'sha256':hashlib.sha256(raw).hexdigest()})
     return f'Published {len(mods)} verified mods for this startup'
 
 
@@ -117,10 +156,15 @@ def main():
     interval=int(setting('POLL_INTERVAL','60'))
     if interval<10: raise ValueError('Polling interval must be at least 10 seconds')
     last=None
+    checked=False
     while True:
-        try: msg=run_once()
+        try:
+            if not checked:
+                at_stage('state write check', check_state)
+                checked=True
+            msg=run_once()
         except core.Pending as e: msg=str(e)
-        except Exception as e: msg='Publication failed: '+type(e).__name__ # do not expose credentials or raw HTTP data
+        except Exception as e: msg=failure_message(e)
         if msg!=last: print(msg,flush=True);last=msg
         time.sleep(interval)
 

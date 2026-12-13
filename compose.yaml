@@ -1,16 +1,4 @@
 services:
-  state-init:
-    image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
-    user: "0:0"
-    command: ["python", "-c", "import os; os.chown('/state', 1000, 1000); os.chmod('/state', 0o755); print('Publisher state directory initialized', flush=True)"]
-    restart: "no"
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [CHOWN, FOWNER]
-    security_opt: [no-new-privileges:true]
-    network_mode: none
-    volumes:
-      - publisher-state:/state
   observer:
     image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
     command: ["python", "/app/observer.py"]
@@ -34,9 +22,33 @@ services:
       start_period: 5s
   publisher:
     image: ${PUBLISHER_IMAGE:-ghcr.io/porkmagus/hamcult-profile-publisher:latest}
+    # Repair the dedicated state mount, then permanently drop root before publishing.
+    user: "0:0"
+    command:
+      - python
+      - -I
+      - -c
+      - |
+        import os, sys, stat
+        fd = os.open("/state", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (info.st_uid, info.st_gid) != (1000, 1000):
+                os.fchown(fd, 1000, 1000)
+            if stat.S_IMODE(info.st_mode) != 0o755:
+                os.fchmod(fd, 0o755)
+        finally:
+            os.close(fd)
+        os.setgroups([])
+        os.setresgid(1000, 1000, 1000)
+        os.setresuid(1000, 1000, 1000)
+        if os.getresuid() != (1000, 1000, 1000) or os.getresgid() != (1000, 1000, 1000) or os.getgroups():
+            raise RuntimeError("Publisher privilege drop failed")
+        os.execv(sys.executable, [sys.executable, "/app/publisher.py"])
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER, SETGID, SETUID]
     security_opt: [no-new-privileges:true]
     environment:
       PROFILE_ID: ${PROFILE_ID:-conan-enhanced}
@@ -62,8 +74,6 @@ services:
       - publisher-state:/state
     networks: [observation, egress]
     depends_on:
-      state-init:
-        condition: service_completed_successfully
       observer:
         condition: service_healthy
 networks:

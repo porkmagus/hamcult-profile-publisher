@@ -21,6 +21,22 @@ MODS_ROOT = Path(core.MOUNT) / 'ConanSandbox' / 'Mods'
 LOCK = threading.Lock()
 CAPTURE = None
 
+# Only these fixed, credential-free reasons may be returned to the client.
+PENDING_REASONS = frozenset({
+    'Waiting for target container', 'Expected one server-files mount on the selected container',
+    'Unsupported server-files mount', 'Observer server-files mount is not read-only',
+    'Nested game mounts are unsupported', 'Game mount changed; recreate the publisher project',
+    'Linked mod directory is unsupported', 'Automatic capture is not enabled',
+    'Waiting for running game container', 'Linked modlist is unsupported',
+    'Generated modlist does not match configured order (missing or multiple PAKs)',
+    'Target changed during capture', 'Content changed during capture',
+    'Cannot identify observer container',
+})
+
+def pending_reason(exc):
+    reason = str(exc)
+    return reason if reason in PENDING_REASONS else 'Target or files not ready'
+
 class UnixHTTP(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -94,13 +110,17 @@ def mount_identity(obj, require_read_only=False):
         raise core.Pending('Observer server-files mount is not read-only')
     if any(x.get('Destination', '').startswith(core.MOUNT + '/') for x in obj.get('Mounts', [])):
         raise core.Pending('Nested game mounts are unsupported')
-    return (m['Type'], m['Source'], m.get('Name'))
+    # Docker may omit Name on bind mounts or represent it as an empty string.
+    # Only named volumes have a meaningful Name; the source path still must match.
+    return (m['Type'], m['Source'], m.get('Name') or None if m['Type'] == 'volume' else None)
 
 def mounted_target():
     raw = inspect_container(TARGET)
     expected = mount_identity(raw)
     # Docker's default hostname is the container ID. No caller-controlled selector.
     own = inspect_container(socket.gethostname())
+    if not own:
+        raise core.Pending('Cannot identify observer container')
     if mount_identity(own, require_read_only=True) != expected:
         raise core.Pending('Game mount changed; recreate the publisher project')
     if MODS_ROOT.resolve(strict=False) != MODS_ROOT:
@@ -175,8 +195,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
             data = json.dumps(result).encode()
-        except core.Pending:
-            self.send_error(409, 'Target or files not ready')
+        except core.Pending as exc:
+            self.send_error(409, pending_reason(exc))
             return
         except Exception:
             self.send_error(503, 'Observer operation failed')

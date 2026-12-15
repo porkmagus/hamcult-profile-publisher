@@ -69,7 +69,12 @@ def observer_request(path, timeout=15):
             return json.loads(r.read(4 * 1024 * 1024))
     except HTTPError as exc:
         if exc.code == 409:
-            raise core.Pending('Waiting for target or mod files to become stable') from None
+            # Observer only returns fixed, credential-free HTTP reason phrases.
+            reason = exc.reason
+            from observer import PENDING_REASONS
+            if reason not in PENDING_REASONS:
+                reason = 'Waiting for target or mod files to become stable'
+            raise core.Pending(reason) from None
         raise
 
 

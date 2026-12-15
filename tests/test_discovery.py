@@ -31,9 +31,16 @@ class DiscoveryTests(unittest.TestCase):
             observer.mount_identity(target, require_read_only=True)
         inherited = {'Mounts': [{**mount, 'RW': False}]}
         self.assertEqual(observer.mount_identity(target), observer.mount_identity(inherited, True))
+        inherited['Mounts'][0]['Name'] = ''
+        self.assertEqual(observer.mount_identity(target), observer.mount_identity(inherited, True))
         nested = {'Mounts': [mount, {'Destination': core.MOUNT + '/ConanSandbox'}]}
         with self.assertRaises(core.Pending):
             observer.mount_identity(nested)
+
+    def test_pending_diagnostics_are_safe(self):
+        self.assertEqual(observer.pending_reason(core.Pending('Observer server-files mount is not read-only')),
+                         'Observer server-files mount is not read-only')
+        self.assertEqual(observer.pending_reason(core.Pending('secret path or credential')), 'Target or files not ready')
 
     def test_capture_token_and_file_change(self):
         with tempfile.TemporaryDirectory() as tmp:

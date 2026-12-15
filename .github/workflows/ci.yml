@@ -56,6 +56,8 @@ jobs:
             return 1
           }
           check_publisher
+          # A direct capture exposes the exact local assertion on failure, without raw inspect data.
+          docker compose exec -T observer python -c "import observer; o,m=observer.mounted_target(); assert o['State']['Running']; c=observer.capture(); assert len(c['mods'])==1; print('Observer mount and capture verified')"
           docker compose exec -T --user 1000:1000 publisher python -c "import json,hashlib,urllib.request as u,profile_core as core; from pathlib import Path; get=lambda p:json.load(u.urlopen('http://observer:8080'+p, timeout=20)); s=get('/snapshot'); assert 'SERVER_NAME=CI-game' in s['Config']['Env']; assert s['QueryEndpoints']; assert core.query(s,None); c=get('/capture'); assert c['mods'][0]['files'][0]['sha256']==hashlib.sha256(b'content').hexdigest(); assert get('/validate/'+c['token'])['valid']; assert not Path('/home/steam/server-files').exists(); assert not Path('/var/run/docker.sock').exists()"
           token=$(docker compose exec -T publisher python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://observer:8080/capture'))['token'])")
           printf 'changed' > "$game/ConanSandbox/Mods/12345/a.pak"

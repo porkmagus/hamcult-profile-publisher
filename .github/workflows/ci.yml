@@ -25,13 +25,21 @@ jobs:
           game="$RUNNER_TEMP/hamcult-ci-game"
           mkdir -p "$game/ConanSandbox/Mods/12345"
           printf 'content' > "$game/ConanSandbox/Mods/12345/a.pak"
-          printf '*12345\\\\a.pak\n' > "$game/ConanSandbox/Mods/modlist.txt"
+          printf '%s\n' '*12345\a.pak' > "$game/ConanSandbox/Mods/modlist.txt"
           docker build -t "$PUBLISHER_IMAGE" .
           export COMPOSE_PROJECT_NAME=hamcult-ci
-          trap 'docker compose down -v; docker rm -f "$CONAN_CONTAINER" >/dev/null 2>&1 || true' EXIT
+          trap 'docker compose down -v || true; docker rm -f "$CONAN_CONTAINER" >/dev/null 2>&1 || true' EXIT
           docker run -d --name "$CONAN_CONTAINER" -e MODS=12345 -e QUERY_PORT=27015 -e SERVER_NAME=CI-game \
-            -v "$game:/home/steam/server-files" -p 127.0.0.1::27015/udp -p 27015/udp \
-            "$PUBLISHER_IMAGE" python -c 'import time; time.sleep(600)'
+            -v "$game:/home/steam/server-files" -p 27015/udp \
+            "$PUBLISHER_IMAGE" python -u -c '
+          import socket
+          sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+          sock.bind(("0.0.0.0",27015))
+          while True:
+              request,peer=sock.recvfrom(1024)
+              if request==b"\xff\xff\xff\xffTSource Engine Query\x00":
+                  sock.sendto(b"\xff\xff\xff\xffI\x11Test\x00Map\x00Folder\x00Game\x00",peer)
+          '
           docker compose config --quiet
           docker compose create publisher
           docker run --rm --user 0:0 -v hamcult-ci_publisher-state:/state "$PUBLISHER_IMAGE" python -c "from pathlib import Path; import os; p=Path('/state/published.json'); p.write_text('preserve-me'); os.chown(p, 1000, 1000); os.chown('/state', 0, 0); os.chmod('/state', 0o755)"
@@ -48,7 +56,7 @@ jobs:
             return 1
           }
           check_publisher
-          docker compose exec -T --user 1000:1000 publisher python -c "import json,hashlib,urllib.request as u; from pathlib import Path; get=lambda p:json.load(u.urlopen('http://observer:8080'+p, timeout=20)); s=get('/snapshot'); assert 'SERVER_NAME=CI-game' in s['Config']['Env']; assert s['QueryEndpoints']; c=get('/capture'); assert c['mods'][0]['files'][0]['sha256']==hashlib.sha256(b'content').hexdigest(); assert get('/validate/'+c['token'])['valid']; assert not Path('/home/steam/server-files').exists(); assert not Path('/var/run/docker.sock').exists()"
+          docker compose exec -T --user 1000:1000 publisher python -c "import json,hashlib,urllib.request as u,profile_core as core; from pathlib import Path; get=lambda p:json.load(u.urlopen('http://observer:8080'+p, timeout=20)); s=get('/snapshot'); assert 'SERVER_NAME=CI-game' in s['Config']['Env']; assert s['QueryEndpoints']; assert core.query(s,None); c=get('/capture'); assert c['mods'][0]['files'][0]['sha256']==hashlib.sha256(b'content').hexdigest(); assert get('/validate/'+c['token'])['valid']; assert not Path('/home/steam/server-files').exists(); assert not Path('/var/run/docker.sock').exists()"
           token=$(docker compose exec -T publisher python -c "import json,urllib.request; print(json.load(urllib.request.urlopen('http://observer:8080/capture'))['token'])")
           printf 'changed' > "$game/ConanSandbox/Mods/12345/a.pak"
           docker compose exec -T publisher python -c "import json,urllib.request; assert not json.load(urllib.request.urlopen('http://observer:8080/validate/$token'))['valid']"

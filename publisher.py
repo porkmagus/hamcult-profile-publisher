@@ -63,6 +63,27 @@ def snapshot():
         return json.loads(r.read(1024*1024))
 
 
+def observer_request(path, timeout=15):
+    try:
+        with urlopen('http://observer:8080' + path, timeout=timeout) as r:
+            return json.loads(r.read(4 * 1024 * 1024))
+    except HTTPError as exc:
+        if exc.code == 409:
+            raise core.Pending('Waiting for target or mod files to become stable') from None
+        raise
+
+
+def capture_remote(key):
+    data = observer_request('/capture', timeout=600)
+    if data.get('startup') != key or not re.fullmatch(r'[0-9a-f]{32}', data.get('token', '')):
+        raise core.Pending('Server changed during capture')
+    return data['mods'], data['token']
+
+
+def remote_valid(token):
+    return observer_request('/validate/' + token).get('valid') is True
+
+
 def password():
     path=os.environ.get('FTPS_PASSWORD_FILE')
     return Path(path).read_text().rstrip('\r\n') if path else setting('FTPS_PASSWORD')
@@ -116,7 +137,8 @@ def profile_settings(remote, public):
 def run_once():
     mods_dir=setting('HAMCULT_MODS_DIR','/game-mods')
     modlist=os.environ.get('HAMCULT_MODLIST_PATH') or None
-    query=setting('QUERY_ADDRESS','192.168.6.10:27015')
+    automatic = os.environ.get('CAPTURE_MODE') == 'observer'
+    query = os.environ.get('QUERY_ADDRESS') or None
     min_up=int(setting('MIN_UPTIME','180'))
     if min_up<0: raise ValueError('Invalid minimum uptime')
     remote=setting('FTPS_REMOTE_FILE','mods-profile.json')
@@ -129,23 +151,46 @@ def run_once():
     o=at_stage('observer snapshot', snapshot)
     if not core.eligible(o,min_up): raise core.Pending('Waiting for stable container startup')
     key=core.startup(o)
-    scope=hashlib.sha256(json.dumps([profile,host,port,user,remote,public,mods_dir,modlist,query,setting('SERVER_NAME','HamCult Orgy Barn')]).encode()).hexdigest()
+    server_name = os.environ.get('SERVER_NAME') or core.env(o, 'SERVER_NAME')
+    if not server_name:
+        if automatic:
+            raise core.Pending('Target SERVER_NAME not available; set an override if necessary')
+        server_name = 'HamCult Orgy Barn'
+    if automatic and not query and not o.get('QueryEndpoints'):
+        raise core.Pending('No reachable published IPv4 query mapping; set QUERY_ADDRESS if necessary')
+    scope=hashlib.sha256(json.dumps([profile,host,port,user,remote,public,automatic,
+        mods_dir if not automatic else None,modlist if not automatic else None,
+        query or o.get('QueryEndpoints'),server_name]).encode()).hexdigest()
     try: old=json.loads(statefile.read_text())
     except (OSError,ValueError): old={}
     if isinstance(old,dict) and old.get('startup')==key and old.get('scope')==scope: return 'Already published this startup'
     if not core.query(o,query): raise core.Pending('Waiting for Conan game query response')
-    mods,checked=at_stage('mod file capture', core.capture, o, mods_dir, modlist, allow_empty=allow_empty)
+    if automatic:
+        mods, token = at_stage('observer mod capture', capture_remote, key)
+    else:
+        mods, checked = at_stage('mod file capture', core.capture, o, mods_dir, modlist, allow_empty=allow_empty)
+
+    def unchanged(now):
+        if (not core.eligible(now, min_up) or core.startup(now) != key
+                or core.ids(now, allow_empty=allow_empty) != core.ids(o, allow_empty=allow_empty)
+                or (not query and now.get('QueryEndpoints') != o.get('QueryEndpoints'))
+                or core.env(now, 'SERVER_NAME') != core.env(o, 'SERVER_NAME')
+                or not core.query(now, query)):
+            return False
+        if automatic:
+            return at_stage('observer mod validation', remote_valid, token)
+        return all(core.signature(p, allow_empty=allow_empty) == s for p, s in checked.items())
+
     now=at_stage('observer snapshot', snapshot)
-    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now,allow_empty=allow_empty)!=core.ids(o,allow_empty=allow_empty) or not core.query(now,query): raise core.Pending('Server changed during capture')
-    if any(core.signature(p,allow_empty=allow_empty)!=s for p,s in checked.items()): raise core.Pending('Mod files changed during capture')
-    payload={'schema':1,'appId':440900,'server':setting('SERVER_NAME','HamCult Orgy Barn'),'startup':key,'publishedAt':datetime.now(timezone.utc).isoformat(),'mods':mods}
+    if not unchanged(now): raise core.Pending('Server or mod files changed during capture')
+    payload={'schema':1,'appId':440900,'server':server_name,'startup':key,'publishedAt':datetime.now(timezone.utc).isoformat(),'mods':mods}
     if edition == 'legacy':
         payload.update(schema=2,game='conan-exiles',edition=edition,profileId=profile,adapter='conan-workshop')
     path=site/'candidate.json';at_stage('state candidate write', core.publish, path, payload)
     raw=at_stage('state candidate read', path.read_bytes)
     # Verify again just before the external upload; state is recorded only after HTTPS verification.
     now=at_stage('observer snapshot', snapshot)
-    if not core.eligible(now,min_up) or core.startup(now)!=key or core.ids(now,allow_empty=allow_empty)!=core.ids(o,allow_empty=allow_empty) or not core.query(now,query) or any(core.signature(p,allow_empty=allow_empty)!=s for p,s in checked.items()): raise core.Pending('Server changed before upload')
+    if not unchanged(now): raise core.Pending('Server or mod files changed before upload')
     at_stage('FTPS upload', upload, path, remote, host, port, user, at_stage('FTPS credentials', password))
     at_stage('public HTTPS verification', verify, public, raw)
     at_stage('published state write', core.publish, statefile, {'startup':key,'scope':scope,'sha256':hashlib.sha256(raw).hexdigest()})

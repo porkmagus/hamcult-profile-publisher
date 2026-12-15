@@ -8,9 +8,13 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     environment:
-      CONTAINER_NAME: ${CONAN_CONTAINER:-conan-exiles-enhanced}
+      CONTAINER_NAME: ${CONAN_CONTAINER:?Set the game container name in Arcane}
+      CAPTURE_MODE: observer
+      PROFILE_ID: ${PROFILE_ID:?Set conan-enhanced or conan-legacy}
       GAME_MODS_ENV: ${GAME_MODS_ENV:-MODS}
       GAME_QUERY_ENV: ${GAME_QUERY_ENV:-QUERY_PORT}
+    volumes_from:
+      - "container:${CONAN_CONTAINER:?Set the game container name in Arcane}:ro"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [observation]
@@ -51,26 +55,21 @@ services:
     cap_add: [CHOWN, FOWNER, SETGID, SETUID]
     security_opt: [no-new-privileges:true]
     environment:
-      PROFILE_ID: ${PROFILE_ID:-conan-enhanced}
-      HAMCULT_MODS_DIR: /game-mods
-      HAMCULT_MODLIST_PATH: ${HAMCULT_MODLIST_PATH:-/game-mods/modlist.txt}
-      QUERY_ADDRESS: ${QUERY_ADDRESS:-192.168.6.10:27015}
-      SERVER_NAME: ${SERVER_NAME:-HamCult Orgy Barn}
+      PROFILE_ID: ${PROFILE_ID:?Set conan-enhanced or conan-legacy}
+      CAPTURE_MODE: observer
+      QUERY_ADDRESS: ${QUERY_ADDRESS:-}
+      SERVER_NAME: ${SERVER_NAME:-}
       MIN_UPTIME: ${MIN_UPTIME:-180}
       POLL_INTERVAL: ${POLL_INTERVAL:-60}
       FTPS_HOST: ${FTPS_HOST:-ftp.hamcult.com}
       FTPS_PORT: ${FTPS_PORT:-21}
       FTPS_USERNAME: ${FTPS_USERNAME:-publisher@hamcult.com}
       FTPS_PASSWORD: ${FTPS_PASSWORD:?Set the FTP password in Arcane}
-      FTPS_REMOTE_FILE: ${FTPS_REMOTE_FILE:-publisher-test.json}
-      PUBLIC_PROFILE_URL: ${PUBLIC_PROFILE_URL:-https://conan.hamcult.com/publisher-test.json}
+      FTPS_REMOTE_FILE: ${FTPS_REMOTE_FILE:?Set the separate profile filename}
+      PUBLIC_PROFILE_URL: ${PUBLIC_PROFILE_URL:?Set the matching HTTPS profile URL}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
-      - type: bind
-        source: ${CONAN_MODS_HOST_PATH:-/var/lib/docker/volumes/arcane-data/_data/projects/conanenhanced/server-files/ConanSandbox/Mods}
-        target: /game-mods
-        read_only: true
-        bind:
-          create_host_path: false
       - publisher-state:/state
     networks: [observation, egress]
     depends_on:

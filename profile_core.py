@@ -66,6 +66,8 @@ def addresses(o, override):
         host, sep, p = override.rpartition(':')
         if not sep or not host or not 1 <= int(p) <= 65535: raise ValueError('Use --query HOST:PORT')
         return [(host, int(p))]
+    if 'QueryEndpoints' in o:
+        return [(host, int(port)) for host, port in o['QueryEndpoints']]
     n = o.get('NetworkSettings', {})
     out = [(a['IPAddress'], port) for a in n.get('Networks', {}).values() if a.get('IPAddress')]
     if o.get('HostConfig', {}).get('NetworkMode') == 'host': out.append(('127.0.0.1', port))

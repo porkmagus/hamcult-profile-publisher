@@ -13,8 +13,6 @@ services:
       PROFILE_ID: ${PROFILE_ID:?Set conan-enhanced or conan-legacy}
       GAME_MODS_ENV: ${GAME_MODS_ENV:-MODS}
       GAME_QUERY_ENV: ${GAME_QUERY_ENV:-QUERY_PORT}
-    volumes_from:
-      - "container:${CONAN_CONTAINER:?Set the game container name in Arcane}:ro"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [observation]

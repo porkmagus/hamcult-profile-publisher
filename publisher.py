@@ -86,7 +86,7 @@ def capture_remote(key):
 
 
 def remote_valid(token):
-    return observer_request('/validate/' + token).get('valid') is True
+    return observer_request('/validate/' + token, timeout=600).get('valid') is True
 
 
 def password():
@@ -175,7 +175,7 @@ def run_once():
     else:
         mods, checked = at_stage('mod file capture', core.capture, o, mods_dir, modlist, allow_empty=allow_empty)
 
-    def unchanged(now):
+    def unchanged(now, final=False):
         if (not core.eligible(now, min_up) or core.startup(now) != key
                 or core.ids(now, allow_empty=allow_empty) != core.ids(o, allow_empty=allow_empty)
                 or (not query and now.get('QueryEndpoints') != o.get('QueryEndpoints'))
@@ -183,7 +183,7 @@ def run_once():
                 or not core.query(now, query)):
             return False
         if automatic:
-            return at_stage('observer mod validation', remote_valid, token)
+            return not final or at_stage('observer mod validation', remote_valid, token)
         return all(core.signature(p, allow_empty=allow_empty) == s for p, s in checked.items())
 
     now=at_stage('observer snapshot', snapshot)
@@ -195,7 +195,10 @@ def run_once():
     raw=at_stage('state candidate read', path.read_bytes)
     # Verify again just before the external upload; state is recorded only after HTTPS verification.
     now=at_stage('observer snapshot', snapshot)
-    if not unchanged(now): raise core.Pending('Server or mod files changed before upload')
+    if not unchanged(now, final=True): raise core.Pending('Server or mod files changed before upload')
+    if automatic:
+        now=at_stage('observer snapshot', snapshot)
+        if not unchanged(now): raise core.Pending('Server changed during final validation')
     at_stage('FTPS upload', upload, path, remote, host, port, user, at_stage('FTPS credentials', password))
     at_stage('public HTTPS verification', verify, public, raw)
     at_stage('published state write', core.publish, statefile, {'startup':key,'scope':scope,'sha256':hashlib.sha256(raw).hexdigest()})

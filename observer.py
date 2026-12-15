@@ -1,4 +1,6 @@
 """Fixed-target Docker bridge. Host-trusted; no publication credentials."""
+import base64
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -7,8 +9,9 @@ import secrets
 import socket
 import threading
 import time
+import tarfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import PurePosixPath
 from urllib.parse import quote
 import profile_core as core
 
@@ -17,7 +20,7 @@ MODS_KEY = os.environ.get('GAME_MODS_ENV', 'MODS')
 PORT_KEY = os.environ.get('GAME_QUERY_ENV', 'QUERY_PORT')
 CAPTURE_MODE = os.environ.get('CAPTURE_MODE', 'local')
 PROFILE = os.environ.get('PROFILE_ID', 'conan-enhanced')
-MODS_ROOT = Path(core.MOUNT) / 'ConanSandbox' / 'Mods'
+MODS_ROOT = PurePosixPath(core.MOUNT) / 'ConanSandbox' / 'Mods'
 LOCK = threading.Lock()
 CAPTURE = None
 
@@ -30,7 +33,10 @@ PENDING_REASONS = frozenset({
     'Waiting for running game container', 'Linked modlist is unsupported',
     'Generated modlist does not match configured order (missing or multiple PAKs)',
     'Target changed during capture', 'Content changed during capture',
-    'Cannot identify observer container',
+    'Cannot identify observer container', 'Missing mod file',
+    'Unexpected archive entry', 'Mod file changed during capture',
+    'Linked or non-directory game path', 'Linked or non-regular game file',
+    'Modlist exceeds size limit', 'Empty mod file',
 })
 
 def pending_reason(exc):
@@ -114,28 +120,137 @@ def mount_identity(obj, require_read_only=False):
     # Only named volumes have a meaningful Name; the source path still must match.
     return (m['Type'], m['Source'], m.get('Name') or None if m['Type'] == 'volume' else None)
 
-def mounted_target():
-    raw = inspect_container(TARGET)
-    expected = mount_identity(raw)
-    # Docker's default hostname is the container ID. No caller-controlled selector.
-    own = inspect_container(socket.gethostname())
-    if not own:
-        raise core.Pending('Cannot identify observer container')
-    if mount_identity(own, require_read_only=True) != expected:
-        raise core.Pending('Game mount changed; recreate the publisher project')
-    if MODS_ROOT.resolve(strict=False) != MODS_ROOT:
-        raise core.Pending('Linked mod directory is unsupported')
-    return sanitize(raw), expected
-
-def files_match(checked, allow_empty):
+def archive_request(container_id, path, method):
+    # Internal callers use only a fixed mod root, validated Workshop IDs, and PAK
+    # basenames from the server's own modlist. No path is accepted from HTTP clients.
+    if not isinstance(path, PurePosixPath) or '..' in path.parts or not (
+            path == MODS_ROOT.parent or path == MODS_ROOT or MODS_ROOT in path.parents):
+        raise ValueError('Invalid internal archive path')
+    connection = UnixHTTP('localhost', timeout=60)
     try:
-        return all(
-            not os.path.lexists(p) if sig is None else
-            (not p.is_symlink() and core.signature(p, allow_empty=allow_empty) == sig)
-            for p, sig in checked.items()
-        )
-    except OSError:
+        connection.request(method, '/containers/' + quote(container_id, safe='') +
+                           '/archive?path=' + quote(str(path), safe=''))
+        response = connection.getresponse()
+        if response.status == 404:
+            connection.close()
+            return None, None, None
+        if response.status != 200:
+            raise RuntimeError('Docker archive unavailable')
+        header = response.getheader('X-Docker-Container-Path-Stat')
+        meta = json.loads(base64.b64decode(header, validate=True))
+        return connection, response, meta
+    except Exception:
+        connection.close()
+        raise
+
+def archive_stat(container_id, path):
+    conn, response, meta = archive_request(container_id, path, 'HEAD')
+    if conn:
+        conn.close()
+    return meta
+
+def require_directory(container_id, path, missing_ok=False):
+    meta = archive_stat(container_id, path)
+    if meta is None and missing_ok:
         return False
+    # Go os.FileMode: ModeDir is 1<<31, ModeSymlink is 1<<27;
+    # exclude any additional type bits and link targets.
+    if meta is None or int(meta['mode']) & 0xfff80000 != 1 << 31 or meta.get('linkTarget'):
+        raise core.Pending('Linked or non-directory game path')
+    return True
+
+def file_meta(meta, allow_empty):
+    if meta is None:
+        raise core.Pending('Missing mod file')
+    if int(meta['mode']) & 0xfff80000 or meta.get('linkTarget'):
+        raise core.Pending('Linked or non-regular game file')
+    size = int(meta['size'])
+    if size < 0 or (not allow_empty and size == 0):
+        raise core.Pending('Empty mod file')
+    return size, meta['mtime'], int(meta['mode'])
+
+def read_file(container_id, path, *, optional=False, keep=False, allow_empty=False):
+    before = archive_stat(container_id, path)
+    if before is None and optional:
+        return None, None
+    signature = file_meta(before, allow_empty)
+    if keep and signature[0] > 1024 * 1024:
+        raise core.Pending('Modlist exceeds size limit')
+    conn, response, header = archive_request(container_id, path, 'GET')
+    if not conn:
+        raise core.Pending('Missing mod file')
+    h = hashlib.sha256()
+    chunks = []
+    try:
+        if file_meta(header, allow_empty) != signature:
+            raise core.Pending('Mod file changed during capture')
+        with tarfile.open(fileobj=response, mode='r|') as archive:
+            member = archive.next()
+            if (member is None or not member.isfile() or member.name != path.name
+                    or member.size != signature[0]):
+                raise core.Pending('Unexpected archive entry')
+            stream = archive.extractfile(member)
+            remaining = member.size
+            while remaining:
+                block = stream.read(min(1024 * 1024, remaining))
+                if not block:
+                    raise core.Pending('Mod file changed during capture')
+                h.update(block)
+                if keep:
+                    chunks.append(block)
+                remaining -= len(block)
+            if archive.next() is not None:
+                raise core.Pending('Unexpected archive entry')
+    finally:
+        conn.close()
+    after = archive_stat(container_id, path)
+    if file_meta(after, allow_empty) != signature:
+        raise core.Pending('Mod file changed during capture')
+    return {'name': path.name, 'size': signature[0], 'sha256': h.hexdigest()}, b''.join(chunks) if keep else None
+
+def archive_capture(obj, allow_empty):
+    container_id = obj['Id']
+    ids = core.ids(obj, allow_empty=allow_empty)
+    require_directory(container_id, MODS_ROOT.parent)
+    if not require_directory(container_id, MODS_ROOT, missing_ok=allow_empty and not ids):
+        return [], None
+    manifest, raw = read_file(container_id, MODS_ROOT / 'modlist.txt', optional=allow_empty and not ids,
+                              keep=True, allow_empty=allow_empty)
+    if manifest is None:
+        return [], None
+    pairs = []
+    for line in raw.decode('utf-8-sig').splitlines():
+        if not line.strip():
+            continue
+        match = core.PAK.fullmatch(line.strip())
+        if not match:
+            raise ValueError('Unexpected generated modlist entry')
+        pairs.append(match.groups())
+    if [mod_id for mod_id, _ in pairs] != ids:
+        raise core.Pending('Generated modlist does not match configured order (missing or multiple PAKs)')
+    mods = []
+    for mod_id, name in pairs:
+        folder = MODS_ROOT / mod_id
+        require_directory(container_id, folder)
+        pak = folder / name
+        file, _ = read_file(container_id, pak)
+        files = [file]
+        for ext in ('.ucas', '.utoc'):
+            companion, _ = read_file(container_id, pak.with_suffix(ext), optional=True)
+            if companion is not None:
+                files.append(companion)
+        mods.append({'id': mod_id, 'pak': name, 'files': files})
+    return mods, manifest
+
+def target():
+    raw = inspect_container(TARGET)
+    mount = mount_identity(raw)
+    return sanitize(raw), mount
+
+def same_target(obj, mount, ids, allow_empty):
+    now, current_mount = target()
+    return (core.eligible(now, 0) and core.startup(now) == core.startup(obj)
+            and current_mount == mount and core.ids(now, allow_empty=allow_empty) == ids)
 
 def capture():
     global CAPTURE
@@ -143,26 +258,16 @@ def capture():
         raise core.Pending('Automatic capture is not enabled')
     with LOCK:
         CAPTURE = None
-        obj, mount = mounted_target()
+        obj, mount = target()
         if not core.eligible(obj, 0):
             raise core.Pending('Waiting for running game container')
         allow_empty = PROFILE == 'conan-legacy'
         ids = core.ids(obj, allow_empty=allow_empty)
-        modlist = MODS_ROOT / 'modlist.txt'
-        if modlist.is_symlink():
-            raise core.Pending('Linked modlist is unsupported')
-        # Current HamCult images remove a stale list when MODS is explicitly empty.
-        if allow_empty and not ids and not os.path.lexists(modlist):
-            mods, checked = [], {modlist: None}
-        else:
-            mods, checked = core.capture(obj, str(MODS_ROOT), allow_empty=allow_empty)
-        now, now_mount = mounted_target()
-        if (not core.eligible(now, 0) or core.startup(now) != core.startup(obj)
-                or mount != now_mount or core.ids(now, allow_empty=allow_empty) != ids
-                or not files_match(checked, allow_empty)):
+        mods, manifest = archive_capture(obj, allow_empty)
+        if not same_target(obj, mount, ids, allow_empty):
             raise core.Pending('Target changed during capture')
         token = secrets.token_hex(16)
-        CAPTURE = (token, time.monotonic(), core.startup(obj), mount, ids, checked, allow_empty)
+        CAPTURE = (token, time.monotonic(), obj, mount, ids, allow_empty, mods, manifest)
         return {'token': token, 'startup': core.startup(obj), 'mods': mods}
 
 def validate(token):
@@ -171,15 +276,17 @@ def validate(token):
     with LOCK:
         if CAPTURE is None:
             return False
-        expected, timestamp, startup, mount, ids, checked, allow_empty = CAPTURE
+        expected, timestamp, obj, mount, ids, allow_empty, mods, manifest = CAPTURE
         if token != expected or time.monotonic() - timestamp > 900:
             return False
         try:
-            now, current_mount = mounted_target()
-            return (core.eligible(now, 0) and core.startup(now) == startup
-                    and current_mount == mount and core.ids(now, allow_empty=allow_empty) == ids
-                    and files_match(checked, allow_empty))
-        except (OSError, ValueError, core.Pending):
+            if not same_target(obj, mount, ids, allow_empty):
+                return False
+            # Docker archive metadata does not include inode/ctime. Re-read the
+            # content before upload instead of trusting timestamps alone.
+            current = archive_capture(obj, allow_empty)
+            return current == (mods, manifest) and same_target(obj, mount, ids, allow_empty)
+        except (OSError, ValueError, core.Pending, tarfile.TarError):
             return False
 
 class Handler(BaseHTTPRequestHandler):

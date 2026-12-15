@@ -42,40 +42,46 @@ class DiscoveryTests(unittest.TestCase):
                          'Observer server-files mount is not read-only')
         self.assertEqual(observer.pending_reason(core.Pending('secret path or credential')), 'Target or files not ready')
 
+    def test_archive_capture_order_and_companions(self):
+        obj = {'Id': 'target', 'Config': {'Env': ['MODS=12345']}}
+        manifest = {'name': 'modlist.txt', 'size': 12, 'sha256': 'manifest'}
+        pak = {'name': 'a.pak', 'size': 1, 'sha256': 'pak'}
+        companion = {'name': 'a.ucas', 'size': 1, 'sha256': 'companion'}
+        with patch.object(observer, 'require_directory', return_value=True), \
+                patch.object(observer, 'read_file', side_effect=[
+                    (manifest, b'*12345\\a.pak\n'), (pak, None), (companion, None), (None, None)]):
+            mods, observed = observer.archive_capture(obj, False)
+            self.assertEqual(observed, manifest)
+            self.assertEqual(mods, [{'id': '12345', 'pak': 'a.pak', 'files': [pak, companion]}])
+
     def test_capture_token_and_file_change(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / '12345').mkdir()
-            pak = root / '12345' / 'a.pak'
-            pak.write_bytes(b'content')
-            (root / 'modlist.txt').write_text('*12345\\a.pak\n')
-            obj = {'Id': 'target', 'State': {'Running': True,
-                    'StartedAt': (datetime.now(timezone.utc)-timedelta(minutes=5)).isoformat()},
-                    'Config': {'Env': ['MODS=12345']}}
-            with patch.object(observer, 'MODS_ROOT', root), patch.object(observer, 'CAPTURE_MODE', 'observer'), \
-                    patch.object(observer, 'mounted_target', return_value=(obj, ('bind', '/game', None))):
-                data = observer.capture()
-                self.assertEqual(data['mods'][0]['id'], '12345')
-                self.assertTrue(observer.validate(data['token']))
-                pak.write_bytes(b'changed')
-                self.assertFalse(observer.validate(data['token']))
-                self.assertFalse(observer.validate('invalid'))
+        obj = {'Id': 'target', 'State': {'Running': True,
+                'StartedAt': (datetime.now(timezone.utc)-timedelta(minutes=5)).isoformat()},
+                'Config': {'Env': ['MODS=12345']}}
+        before = ([{'id': '12345', 'files': [{'sha256': 'before'}]}], {'sha256': 'manifest'})
+        after = ([{'id': '12345', 'files': [{'sha256': 'after'}]}], {'sha256': 'manifest'})
+        with patch.object(observer, 'CAPTURE_MODE', 'observer'), \
+                patch.object(observer, 'target', return_value=(obj, ('bind', '/game', None))), \
+                patch.object(observer, 'archive_capture', side_effect=[before, before, after]):
+            data = observer.capture()
+            self.assertTrue(observer.validate(data['token']))
+            self.assertFalse(observer.validate(data['token']))
+            self.assertFalse(observer.validate('invalid'))
 
     def test_legacy_empty_list_deleted(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'Mods'
-            obj = {'Id': 'target', 'State': {'Running': True,
-                    'StartedAt': (datetime.now(timezone.utc)-timedelta(minutes=5)).isoformat()},
-                    'Config': {'Env': ['MODS=']}}
-            with patch.object(observer, 'MODS_ROOT', root), patch.object(observer, 'CAPTURE_MODE', 'observer'), \
-                    patch.object(observer, 'PROFILE', 'conan-legacy'), \
-                    patch.object(observer, 'mounted_target', return_value=(obj, ('bind', '/game', None))):
-                data = observer.capture()
-                self.assertEqual(data['mods'], [])
-                self.assertTrue(observer.validate(data['token']))
-                root.mkdir()
-                (root / 'modlist.txt').write_text('stale')
-                self.assertFalse(observer.validate(data['token']))
+        obj = {'Id': 'target', 'Config': {'Env': ['MODS=']}}
+        with patch.object(observer, 'require_directory', return_value=True), \
+                patch.object(observer, 'read_file', return_value=(None, None)):
+            self.assertEqual(observer.archive_capture(obj, True), ([], None))
+            with self.assertRaises(ValueError):
+                observer.archive_capture({'Id': 'target', 'Config': {'Env': []}}, True)
+
+    def test_archive_rejects_symlink_and_nonregular(self):
+        for mode in (1 << 27, 1 << 31, 1 << 25):
+            with self.assertRaises(core.Pending):
+                observer.file_meta({'mode': mode, 'size': 5, 'mtime': 't'}, False)
+        self.assertEqual(observer.file_meta({'mode': 0o644, 'size': 5, 'mtime': 't'}, False),
+                         (5, 't', 0o644))
 
     def test_remote_publisher_does_not_need_game_mount(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,7 +99,7 @@ class DiscoveryTests(unittest.TestCase):
                     patch.object(publisher, 'remote_valid', return_value=True) as check, \
                     patch.object(publisher, 'upload') as upload, patch.object(publisher, 'verify'):
                 self.assertEqual(publisher.run_once(), 'Published 1 verified mods for this startup')
-                self.assertEqual(check.call_count, 2)
+                self.assertEqual(check.call_count, 1)
                 upload.assert_called_once()
                 self.assertIn('Auto server', (Path(tmp)/'candidate.json').read_text())
 
